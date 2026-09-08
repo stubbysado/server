@@ -72,6 +72,13 @@ vfs objects = recycle
 recycle:repository = .recycle
 recycle:directory_mode = 755
 recycle:versions = yes
+
+[pve]
+path = /mnt/server/10-Backup/pve
+browseable = no
+read only = no
+guest ok = no
+valid users = oggy
 EOF
 
 SAMBAPASSWORD="XXXXX"
