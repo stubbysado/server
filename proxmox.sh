@@ -175,7 +175,6 @@ mapfile -t ALL_DISKS < <(lsblk -dno NAME,TYPE | awk '$2=="disk"{print $1}')
 BOOT_DISKS=()
 DISKS=()
 
-# Determine boot disks and disks to check
 for d in "${ALL_DISKS[@]}"; do
     [[ "$d" == zram* ]] && continue
 
