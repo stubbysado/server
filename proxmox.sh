@@ -144,6 +144,7 @@ chmod 755 -v /root/update.sh
 # SMARTCTL
 tee /root/smartctl.sh <<'EOF'
 #!/usr/bin/env bash
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 
 set -uo pipefail
 
