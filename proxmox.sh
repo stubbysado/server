@@ -169,7 +169,6 @@ RUN_OUTPUT=""
 
 log() { RUN_OUTPUT+="$1"$'\n'; }
 
-# Gather all block devices of type "disk"
 mapfile -t ALL_DISKS < <(lsblk -dno NAME,TYPE | awk '$2=="disk"{print $1}')
 
 BOOT_DISKS=()
