@@ -226,6 +226,14 @@ get_attr_raw() {
     echo "$1" | awk '{print $10}' | grep -oE '^[0-9]+' | head -n1
 }
 
+get_temp() {
+    local t
+    t="$(grep -m1 -i '^Temperature:' "$1" | awk '{print $2}')"
+    [[ -z "$t" ]] && t="$(awk '$2 ~ /^(Temperature_Celsius|Airflow_Temperature_Cel)$/ {print $10; exit}' "$1")"
+    [[ -z "$t" ]] && t="$(grep -m1 -i '^Current Drive Temperature:' "$1" | awk '{print $4}')"
+    echo "$t"
+}
+
 declare -A disk_label=()
 declare -A disk_status=()
 declare -A disk_current_block=()
@@ -240,7 +248,7 @@ for disk in "${DISKS[@]}"; do
     smartctl -a "$dev" >"$raw_dump" 2>/dev/null
     if [[ ! -s "$raw_dump" ]]; then
         disk_label["$disk"]="UNREADABLE"
-        disk_status["$disk"]="ERROR"
+        disk_status["$disk"]="[TEMP: N/A] [ERROR]"
         disk_current_block["$disk"]="(smartctl produced no output for this disk)"
         disk_previous_block["$disk"]="(no previous data)"
         ERROR_DISKS+=("$disk")
@@ -256,6 +264,7 @@ for disk in "${DISKS[@]}"; do
     [[ -z "$serial" ]] && serial="unknown-serial"
 
     health="$(get_health "$raw_dump")"
+    temp="$(get_temp "$raw_dump")"
     disk_label["$disk"]="$model $serial"
 
     state_file="$STATE_DIR/${disk}.state"
@@ -315,15 +324,19 @@ for disk in "${DISKS[@]}"; do
     echo -n "$new_state" > "$state_file"
     unset prev_line prev_raw
 
+    t_fmt="[TEMP: ${temp:-N/A}]"
+
     if (( is_error )); then
         [[ "$health" != "PASSED" && "$health" != "OK" ]] && current_block+="Overall health: $health"$'\n'
         [[ "$health" != "$prev_health" ]] && previous_block+="Overall health (previous run): $prev_health"$'\n'
-        disk_status["$disk"]="ERROR"
+        
+        disk_status["$disk"]="$t_fmt [ERROR]"
+        
         disk_current_block["$disk"]="${current_block%$'\n'}"
         disk_previous_block["$disk"]="${previous_block%$'\n'}"
         ERROR_DISKS+=("$disk")
     else
-        disk_status["$disk"]="OK"
+        disk_status["$disk"]="$t_fmt [OK]"
     fi
 
     rm -f "$raw_dump"
@@ -340,7 +353,7 @@ if [[ ${#ERROR_DISKS[@]} -gt 0 ]]; then
     log ""
     log "ERROR LOG:"
     for disk in "${ERROR_DISKS[@]}"; do
-        log "/dev/$disk: ${disk_label[$disk]}: ERROR"
+        log "/dev/$disk: ${disk_label[$disk]}: ${disk_status[$disk]}"
         log ""
         log "CURRENT:"
         log "----------------------------------------------------------------------------------------------------"
