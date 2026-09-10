@@ -140,3 +140,231 @@ EOF
 
 chmod 755 -v /root/update.sh
 (crontab -l 2>/dev/null; echo '0 4 * * 1 /root/update.sh > /root/update.log 2>&1') | crontab -
+
+# SMARTCTL
+tee /root/smartctl.sh <<'EOF'
+#!/usr/bin/env bash
+
+set -uo pipefail
+
+LOG_FILE="/mnt/pve/pve_backup/smartctl.log"
+STATE_DIR="/dev/shm/smartctl"
+
+declare -A WATCH_ATTRS=(
+  [5]=0
+  [10]=0
+  [184]=0
+  [187]=0
+  [188]=0
+  [196]=0
+  [197]=0
+  [198]=0
+  [199]=25
+)
+
+mkdir -p "$STATE_DIR"
+
+TIMESTAMP="$(date '+%Y-%m-%d, %H:%M')"
+RUN_OUTPUT=""
+
+log() { RUN_OUTPUT+="$1"$'\n'; }
+
+# Gather all block devices of type "disk"
+mapfile -t ALL_DISKS < <(lsblk -dno NAME,TYPE | awk '$2=="disk"{print $1}')
+
+BOOT_DISKS=()
+DISKS=()
+
+# Determine boot disks and disks to check
+for d in "${ALL_DISKS[@]}"; do
+    [[ "$d" == zram* ]] && continue
+
+    # Check if this disk (or any of its partitions/logical volumes) mounts to "/"
+    if lsblk -rno MOUNTPOINT "/dev/$d" 2>/dev/null | grep -qFx "/"; then
+        BOOT_DISKS+=("$d")
+        continue
+    fi
+
+    DISKS+=("$d")
+done
+
+if [[ ${#BOOT_DISKS[@]} -eq 0 ]]; then
+    log "WARNING: could not determine boot disk automatically -- it was NOT excluded from this run."
+    log ""
+fi
+
+if [[ ${#DISKS[@]} -eq 0 ]]; then
+    log "${TIMESTAMP}:"
+    log ""
+    log "No non-boot disks found to check (boot disk(s) detected: ${BOOT_DISKS[*]:-none})."
+    log ""
+    {
+        flock -w 30 9 || exit 1
+        printf '%s' "$RUN_OUTPUT" >> "$LOG_FILE"
+    } 9>>"$LOG_FILE"
+    exit 0
+fi
+
+get_field() {
+    grep -m1 -E "$2" "$1" | sed -E 's/^[^:]*:[[:space:]]*//'
+}
+
+get_health() {
+    local h
+    h="$(get_field "$1" '^SMART overall-health self-assessment test result')"
+    [[ -z "$h" ]] && h="$(get_field "$1" '^SMART Health Status')"
+    echo "${h:-UNKNOWN}"
+}
+
+get_attr_line() {
+    awk -v id="$2" '
+        {
+            n=$1+0
+            if (n==id && $1 ~ /^[0-9]+$/) { print; exit }
+        }
+    ' "$1"
+}
+
+get_attr_raw() {
+    echo "$1" | awk '{print $10}' | grep -oE '^[0-9]+' | head -n1
+}
+
+declare -A disk_label=()
+declare -A disk_status=()
+declare -A disk_current_block=()
+declare -A disk_previous_block=()
+ERROR_DISKS=()
+
+for disk in "${DISKS[@]}"; do
+    dev="/dev/$disk"
+    raw_dump="$(mktemp)"
+    trap 'rm -f "$raw_dump"' RETURN
+
+    smartctl -a "$dev" >"$raw_dump" 2>/dev/null
+    if [[ ! -s "$raw_dump" ]]; then
+        disk_label["$disk"]="UNREADABLE"
+        disk_status["$disk"]="ERROR"
+        disk_current_block["$disk"]="(smartctl produced no output for this disk)"
+        disk_previous_block["$disk"]="(no previous data)"
+        ERROR_DISKS+=("$disk")
+        rm -f "$raw_dump"
+        continue
+    fi
+
+    model="$(get_field "$raw_dump" '^Device Model')"
+    [[ -z "$model" ]] && model="$(get_field "$raw_dump" '^Model Number')"
+    [[ -z "$model" ]] && model="unknown-model"
+
+    serial="$(get_field "$raw_dump" '^Serial Number')"
+    [[ -z "$serial" ]] && serial="unknown-serial"
+
+    health="$(get_health "$raw_dump")"
+    disk_label["$disk"]="$model $serial"
+
+    state_file="$STATE_DIR/${disk}.state"
+    prev_health="UNKNOWN"
+    declare -A prev_line=()
+    declare -A prev_raw=()
+
+    if [[ -f "$state_file" ]]; then
+        while IFS= read -r line; do
+            case "$line" in
+                HEALTH=*) prev_health="${line#HEALTH=}" ;;
+                ATTR=*)
+                    rest="${line#ATTR=}"
+                    id="${rest%%|*}"
+                    rest="${rest#*|}"
+                    raw="${rest%%|*}"
+                    full="${rest#*|}"
+                    prev_raw["$id"]="$raw"
+                    prev_line["$id"]="$full"
+                    ;;
+            esac
+        done < "$state_file"
+    fi
+
+    is_error=0
+    [[ "$health" != "PASSED" && "$health" != "OK" ]] && is_error=1
+
+    current_block=""
+    previous_block=""
+    new_state="HEALTH=${health}"$'\n'
+
+    for id in "${!WATCH_ATTRS[@]}"; do
+        threshold="${WATCH_ATTRS[$id]}"
+        line="$(get_attr_line "$raw_dump" "$id")"
+        [[ -z "$line" ]] && continue
+
+        raw="$(get_attr_raw "$line")"
+        [[ -z "$raw" ]] && raw=0
+
+        p_raw="${prev_raw[$id]:-0}"
+        p_line="${prev_line[$id]:-  (no previous data)}"
+
+        attr_error=0
+        if   (( raw > threshold ));        then attr_error=1
+        elif (( raw > 0 && raw > p_raw )); then attr_error=1
+        fi
+
+        if (( attr_error )); then
+            is_error=1
+            current_block+="$line"$'\n'
+            previous_block+="$p_line"$'\n'
+        fi
+
+        new_state+="ATTR=${id}|${raw}|${line}"$'\n'
+    done
+
+    echo -n "$new_state" > "$state_file"
+    unset prev_line prev_raw
+
+    if (( is_error )); then
+        [[ "$health" != "PASSED" && "$health" != "OK" ]] && current_block+="Overall health: $health"$'\n'
+        [[ "$health" != "$prev_health" ]] && previous_block+="Overall health (previous run): $prev_health"$'\n'
+        disk_status["$disk"]="ERROR"
+        disk_current_block["$disk"]="${current_block%$'\n'}"
+        disk_previous_block["$disk"]="${previous_block%$'\n'}"
+        ERROR_DISKS+=("$disk")
+    else
+        disk_status["$disk"]="OK"
+    fi
+
+    rm -f "$raw_dump"
+done
+
+log "${TIMESTAMP}:"
+log ""
+
+for disk in "${DISKS[@]}"; do
+    log "/dev/$disk: ${disk_label[$disk]}: ${disk_status[$disk]}"
+done
+
+if [[ ${#ERROR_DISKS[@]} -gt 0 ]]; then
+    log ""
+    log "ERROR LOG:"
+    for disk in "${ERROR_DISKS[@]}"; do
+        log "/dev/$disk: ${disk_label[$disk]}: ERROR"
+        log ""
+        log "CURRENT:"
+        log "----------------------------------------------------------------------------------------------------"
+        log "${disk_current_block[$disk]}"
+        log "----------------------------------------------------------------------------------------------------"
+        log "PREVIOUS:"
+        log "----------------------------------------------------------------------------------------------------"
+        log "${disk_previous_block[$disk]}"
+        log "----------------------------------------------------------------------------------------------------"
+        log ""
+    done
+fi
+
+log ""
+
+mkdir -p "$(dirname "$LOG_FILE")" 2>/dev/null
+
+{
+    flock -w 30 9 || { echo "smartctl-watch: could not lock $LOG_FILE" >&2; exit 1; }
+    printf '%s' "$RUN_OUTPUT" >> "$LOG_FILE"
+} 9>>"$LOG_FILE"
+EOF
+
+(crontab -l 2>/dev/null; echo '0 0 * * 0 /root/smartctl.sh') | crontab -
