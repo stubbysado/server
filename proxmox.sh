@@ -365,4 +365,5 @@ mkdir -p "$(dirname "$LOG_FILE")" 2>/dev/null
 } 9>>"$LOG_FILE"
 EOF
 
+chmod 755 -v /root/smartctl.sh
 (crontab -l 2>/dev/null; echo '0 0 * * * /root/smartctl.sh') | crontab -
