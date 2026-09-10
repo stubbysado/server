@@ -176,8 +176,7 @@ DISKS=()
 
 for d in "${ALL_DISKS[@]}"; do
     [[ "$d" == zram* ]] && continue
-
-    # Check if this disk (or any of its partitions/logical volumes) mounts to "/"
+    
     if lsblk -rno MOUNTPOINT "/dev/$d" 2>/dev/null | grep -qFx "/"; then
         BOOT_DISKS+=("$d")
         continue
