@@ -43,7 +43,7 @@ CHECK_SCRIPT="$BASE_DIR/check.sh"
 
 echo "[1/7] INSTALL DEPENDENCIES"
 apt update
-apt install -y nginx iputils-ping curl bc
+apt install -y nginx iputils-ping curl
 
 echo "[2/7] CREATE DIRECTORIES"
 mkdir -p "$BASE_DIR"
@@ -104,84 +104,90 @@ BASE_DIR="/root/uptime"
 CONF_FILE="$BASE_DIR/uptime.conf"
 DATA_DIR="$BASE_DIR/data"
 LOG_FILE="$BASE_DIR/uptime.log"
+ERROR_LOG="$BASE_DIR/error.log"
 WWW_DIR="/var/www/uptime"
 
 NOW=$(date '+%Y-%m-%d %H:%M')
 TS=$(date '+%s')
+CUTOFF_24H=$((TS - 86400))
 
 echo "[$NOW] Starting check..." >> "$LOG_FILE"
 
-# CHECK TARGET, UPDATE STATE FILES
+# CHECK TARGETS
 while IFS='|' read -r name target; do
-    name=$(echo "$name" | xargs)
-    target=$(echo "$target" | xargs)
+    name=$(echo "$name" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
+    target=$(echo "$target" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
     [[ -z "$name" || "$name" == \#* ]] && continue
 
-    slug=$(echo "$name" | tr '[:upper:]' '[:lower:]' | sed 's/[^a-z0-9]/_/g')
+    # Include target in slug so duplicate names (e.g. dns) stay separate
+    slug=$(echo "${name}_${target}" | tr '[:upper:]' '[:lower:]' | sed 's/[^a-z0-9]/_/g')
     datafile="$DATA_DIR/${slug}.log"
-    statefile="$DATA_DIR/${slug}.state"
 
     status="DOWN"
     ping_ms="—"
 
     if [[ "$target" == http://* || "$target" == https://* ]]; then
         result=$(curl -o /dev/null -s -w "%{http_code} %{time_total}" \
-            --max-time 10 --connect-timeout 5 "$target" 2>/dev/null || echo "000 0")
+            --max-time 10 --connect-timeout 5 "$target" 2>/dev/null || true)
         http_code=$(echo "$result" | awk '{print $1}')
         time_total=$(echo "$result" | awk '{print $2}')
         if [[ "$http_code" =~ ^[23] ]]; then
             status="UP"
-            ping_ms=$(echo "$time_total * 1000 / 1" | bc)
+            ping_ms=$(awk -v t="${time_total:-0}" 'BEGIN {printf "%.0f", t * 1000}')
         fi
     else
         result=$(ping -c 1 -W 5 "$target" 2>/dev/null | grep 'time=' || true)
         if [[ -n "$result" ]]; then
             status="UP"
-            ping_ms=$(echo "$result" | grep -oP 'time=\K[0-9.]+' | awk '{printf "%d", $1}')
+            ping_ms=$(echo "$result" | grep -oP 'time=\K[0-9.]+' | awk '{printf "%.0f", $1}')
         fi
     fi
 
+    # Record check and prune entries older than 24h
     echo "${TS}|${status}|${ping_ms}" >> "$datafile"
-    tail -n 720 "$datafile" > "${datafile}.tmp" && mv "${datafile}.tmp" "$datafile"
+    awk -F'|' -v c="$CUTOFF_24H" '$1 >= c' "$datafile" > "${datafile}.tmp" && mv "${datafile}.tmp" "$datafile"
 
-    prev_status=$(grep '^prev_status=' "$statefile" 2>/dev/null | cut -d'=' -f2)
-    down_since=$(grep '^down_since=' "$statefile" 2>/dev/null | cut -d'=' -f2-)
-    last_down=$(grep '^last_down=' "$statefile" 2>/dev/null | cut -d'=' -f2-)
-    down_count=$(grep '^down_count=' "$statefile" 2>/dev/null | cut -d'=' -f2)
-    down_count=${down_count:-0}
-
-    if [[ "$status" == "DOWN" && "$prev_status" != "DOWN" ]]; then
-        down_since="$NOW"
-        down_count=$((down_count + 1))
-    elif [[ "$status" == "UP" && "$prev_status" == "DOWN" ]]; then
-        last_down="$down_since ($down_count x)"
-        down_since=""
+    # Log only DOWN events to error.log
+    if [[ "$status" == "DOWN" ]]; then
+        err_time=$(date '+%H:%M:%S')
+        echo "${TS}|${err_time}|${name}|${target}" >> "$ERROR_LOG"
     fi
-
-    printf 'prev_status=%s\ndown_since=%s\nlast_down=%s\ndown_count=%s\n' \
-        "$status" "$down_since" "$last_down" "$down_count" > "$statefile"
 
     echo "[$NOW]   $name ($target) -> $status ${ping_ms}ms" >> "$LOG_FILE"
 
 done < "$CONF_FILE"
 
-# REGENERATE HTML DASHBOARD
+# Prune error.log to last 24h and cap uptime.log size
+if [[ -f "$ERROR_LOG" ]]; then
+    awk -F'|' -v c="$CUTOFF_24H" '$1 >= c' "$ERROR_LOG" > "${ERROR_LOG}.tmp" && mv "${ERROR_LOG}.tmp" "$ERROR_LOG"
+fi
+tail -n 500 "$LOG_FILE" > "${LOG_FILE}.tmp" && mv "${LOG_FILE}.tmp" "$LOG_FILE"
+
+# BUILD STATUS ROWS
 ROWS=""
 TOTAL=0
 UP_COUNT=0
 DOWN_COUNT=0
 
+color_pct() {
+    local p="$1"
+    if [[ "$p" == "—" ]]; then
+        echo "white"
+    else
+        awk -v p="$p" 'BEGIN { if (p >= 99) print "green"; else if (p >= 90) print "yellow"; else print "red" }'
+    fi
+}
+
 while IFS='|' read -r name target; do
-    name=$(echo "$name" | xargs)
-    target=$(echo "$target" | xargs)
+    name=$(echo "$name" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
+    target=$(echo "$target" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
     [[ -z "$name" || "$name" == \#* ]] && continue
 
     TOTAL=$((TOTAL + 1))
-    slug=$(echo "$name" | tr '[:upper:]' '[:lower:]' | sed 's/[^a-z0-9]/_/g')
+    slug=$(echo "${name}_${target}" | tr '[:upper:]' '[:lower:]' | sed 's/[^a-z0-9]/_/g')
     datafile="$DATA_DIR/${slug}.log"
-    statefile="$DATA_DIR/${slug}.state"
 
-    if [[ -f "$datafile" ]]; then
+    if [[ -f "$datafile" && -s "$datafile" ]]; then
         last=$(tail -n 1 "$datafile")
         cur_status=$(echo "$last" | cut -d'|' -f2)
         cur_ping=$(echo "$last" | cut -d'|' -f3)
@@ -190,34 +196,20 @@ while IFS='|' read -r name target; do
         cur_ping="—"
     fi
 
-    cutoff_24h=$((TS - 86400))
-    total_24h=0; up_24h=0
+    total_24h=0
+    up_24h=0
     if [[ -f "$datafile" ]]; then
         while IFS='|' read -r t s p; do
-            [[ "$t" -ge "$cutoff_24h" ]] || continue
+            [[ "$t" -ge "$CUTOFF_24H" ]] || continue
             total_24h=$((total_24h + 1))
             [[ "$s" == "UP" ]] && up_24h=$((up_24h + 1))
         done < "$datafile"
     fi
+
     if [[ $total_24h -gt 0 ]]; then
-        pct_24h=$(echo "scale=1; $up_24h * 100 / $total_24h" | bc)
+        pct_24h=$(awk -v u="$up_24h" -v t="$total_24h" 'BEGIN {printf "%.1f", (u * 100) / t}')
     else
         pct_24h="—"
-    fi
-
-    cutoff_30d=$((TS - 2592000))
-    total_30d=0; up_30d=0
-    if [[ -f "$datafile" ]]; then
-        while IFS='|' read -r t s p; do
-            [[ "$t" -ge "$cutoff_30d" ]] || continue
-            total_30d=$((total_30d + 1))
-            [[ "$s" == "UP" ]] && up_30d=$((up_30d + 1))
-        done < "$datafile"
-    fi
-    if [[ $total_30d -gt 0 ]]; then
-        pct_30d=$(echo "scale=1; $up_30d * 100 / $total_30d" | bc)
-    else
-        pct_30d="—"
     fi
 
     if [[ "$cur_status" == "UP" ]]; then
@@ -234,31 +226,9 @@ while IFS='|' read -r name target; do
         cur_ping="—"
     fi
 
-    color_pct() {
-        local p="$1"
-        if [[ "$p" == "—" ]]; then echo "white"
-        elif (( $(echo "$p >= 99" | bc -l) )); then echo "green"
-        elif (( $(echo "$p >= 90" | bc -l) )); then echo "yellow"
-        else echo "red"
-        fi
-    }
     c24=$(color_pct "$pct_24h")
-    c30=$(color_pct "$pct_30d")
-
     [[ "$pct_24h" != "—" ]] && pct_24h="${pct_24h}%"
-    [[ "$pct_30d" != "—" ]] && pct_30d="${pct_30d}%"
     [[ "$cur_ping" != "—" ]] && cur_ping="${cur_ping} ms"
-
-    col_down="—"
-    col_last_down="—"
-    if [[ -f "$statefile" ]]; then
-        s_down_since=$(grep '^down_since=' "$statefile" | cut -d'=' -f2-)
-        s_last_down=$(grep '^last_down=' "$statefile" | cut -d'=' -f2-)
-        [[ -n "$s_down_since" ]] && col_down="$s_down_since"
-        [[ -n "$s_last_down" ]] && col_last_down="$s_last_down"
-    fi
-    down_class="white"
-    [[ "$col_down" != "—" ]] && down_class="red"
 
     ROWS="${ROWS}
       <div class=\"row\">
@@ -267,12 +237,36 @@ while IFS='|' read -r name target; do
         <span class=\"col-target\">${target}</span>
         <span class=\"col-ping ${ping_class}\">${cur_ping}</span>
         <span class=\"col-u24 ${c24}\">${pct_24h}</span>
-        <span class=\"col-u30 ${c30}\">${pct_30d}</span>
-        <span class=\"col-down ${down_class}\">${col_down}</span>
-        <span class=\"col-lastdown white\">${col_last_down}</span>
       </div>"
 
 done < "$CONF_FILE"
+
+# BUILD ERROR LOG ROWS (newest first)
+LOG_ROWS=""
+ERR_COUNT=0
+if [[ -f "$ERROR_LOG" && -s "$ERROR_LOG" ]]; then
+    while IFS='|' read -r e_ts e_time e_name e_target; do
+        [[ -z "$e_time" ]] && continue
+        ERR_COUNT=$((ERR_COUNT + 1))
+        LOG_ROWS="${LOG_ROWS}
+      <div class=\"log-row\">${e_time}: <span class=\"red\">[DOWN]</span> ${e_name} | ${e_target}</div>"
+    done < <(tac "$ERROR_LOG")
+fi
+
+if [[ $ERR_COUNT -eq 0 ]]; then
+    LOG_ROWS="<div class=\"log-empty\">no down events in the last 24h</div>"
+    LOG_TAB_CLASS=""
+else
+    LOG_TAB_CLASS="red"
+fi
+
+# CALCULATE NEXT CRON RUN (:30)
+CUR_MIN=$(date '+%-M')
+if [[ $CUR_MIN -lt 30 ]]; then
+    NEXT_TS=$(date -d "$(date '+%Y-%m-%d %H:30:00')" '+%s')
+else
+    NEXT_TS=$(date -d "$(date '+%Y-%m-%d %H:30:00') + 1 hour" '+%s')
+fi
 
 cat > "$WWW_DIR/index.html" << HTMLEOF
 <!DOCTYPE html>
@@ -284,29 +278,34 @@ cat > "$WWW_DIR/index.html" << HTMLEOF
 <style>
   *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
   body { background: #0d0d0d; font-family: 'Courier New', Courier, monospace; font-size: 14px; color: #e8e8e8; padding: 2rem; }
-  .wrap { max-width: 1200px; margin: 0 auto; }
+  .wrap { max-width: 900px; margin: 0 auto; }
   .topbar { display: flex; align-items: baseline; gap: 2rem; margin-bottom: 1.5rem; flex-wrap: wrap; }
+  .tabs { display: flex; gap: 1rem; }
+  .tab { background: none; border: none; font: inherit; color: #777; cursor: pointer; padding: 0; }
+  .tab:hover { color: #e8e8e8; }
+  .tab.active { color: #5fafd7; text-decoration: underline; text-underline-offset: 4px; }
+  .tab.red { color: #d75f5f; }
+  .hidden { display: none; }
   .cyan   { color: #5fafd7; }
   .green  { color: #5faf5f; }
   .red    { color: #d75f5f; }
   .yellow { color: #d7af5f; }
   .white  { color: #e8e8e8; }
-  .header, .row { display: grid; grid-template-columns: 7ch 30ch 30ch 9ch 7ch 7ch 17ch 30ch; align-items: center; padding: 5px 0; column-gap: 1.5ch; }
+  .header, .row { display: grid; grid-template-columns: 7ch 22ch 1fr 9ch 7ch; align-items: center; padding: 5px 0; column-gap: 1.5ch; }
   .header { padding-bottom: 8px; border-bottom: 1px solid #222; margin-bottom: 4px; }
-  .col-name, .col-target, .col-down, .col-lastdown { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .col-name, .col-target { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .log-row { padding: 5px 0; border-bottom: 1px solid #181818; word-break: break-all; }
+  .log-empty { color: #777; padding: 10px 0; }
   .footer { display: flex; gap: 2rem; flex-wrap: wrap; margin-top: 1.25rem; }
   @media (max-width: 768px) {
     body { padding: 1rem; font-size: 12px; }
     .header { display: none; }
-    .row { display: grid; grid-template-columns: 7ch 1fr auto; grid-template-rows: auto auto auto auto; column-gap: 8px; row-gap: 2px; padding: 10px 0; border-top: 1px solid #1c1c1c; }
-    .col-status   { grid-column: 1; grid-row: 1; }
-    .col-name     { grid-column: 2; grid-row: 1; }
-    .col-u24      { grid-column: 3; grid-row: 1; text-align: right; }
-    .col-target   { grid-column: 2; grid-row: 2; font-size: 11px; }
-    .col-ping     { grid-column: 1; grid-row: 2; font-size: 11px; }
-    .col-u30      { grid-column: 3; grid-row: 2; font-size: 11px; text-align: right; }
-    .col-down     { grid-column: 1 / -1; grid-row: 3; font-size: 11px; }
-    .col-lastdown { grid-column: 1 / -1; grid-row: 4; font-size: 11px; }
+    .row { display: grid; grid-template-columns: 7ch 1fr auto; grid-template-rows: auto auto; column-gap: 8px; row-gap: 2px; padding: 10px 0; border-top: 1px solid #1c1c1c; }
+    .col-status { grid-column: 1; grid-row: 1; }
+    .col-name   { grid-column: 2; grid-row: 1; }
+    .col-u24    { grid-column: 3; grid-row: 1; text-align: right; }
+    .col-ping   { grid-column: 1; grid-row: 2; font-size: 11px; }
+    .col-target { grid-column: 2 / 4; grid-row: 2; font-size: 11px; }
   }
 </style>
 </head>
@@ -315,13 +314,46 @@ cat > "$WWW_DIR/index.html" << HTMLEOF
 
   <div class="topbar">
     <span class="cyan">uptime</span>
+    <div class="tabs">
+      <button class="tab active" onclick="showTab('status', this)">[status]</button>
+      <button class="tab ${LOG_TAB_CLASS}" onclick="showTab('log', this)">[log: ${ERR_COUNT}]</button>
+    </div>
     <span class="white" id="next"></span>
   </div>
 
+  <div id="tab-status">
+    <div class="header">
+      <span>status</span>
+      <span>name</span>
+      <span>target</span>
+      <span>ping</span>
+      <span>24h</span>
+    </div>
+
+    ${ROWS}
+
+    <div class="footer">
+      <span>total: ${TOTAL}</span>
+      <span class="green">up: ${UP_COUNT}</span>
+      <span class="red">down: ${DOWN_COUNT}</span>
+    </div>
+  </div>
+
+  <div id="tab-log" class="hidden">
+    ${LOG_ROWS}
+  </div>
+
   <script>
-    var last = ${TS}000;
+    function showTab(name, btn) {
+      document.getElementById('tab-status').classList.toggle('hidden', name !== 'status');
+      document.getElementById('tab-log').classList.toggle('hidden', name !== 'log');
+      document.querySelectorAll('.tab').forEach(function(b) { b.classList.remove('active'); });
+      btn.classList.add('active');
+    }
+
+    var nextRun = ${NEXT_TS}000;
     function tick() {
-      var diff = 3600 - Math.floor((Date.now() - last) / 1000);
+      var diff = Math.floor((nextRun - Date.now()) / 1000);
       if (diff < 0) diff = 0;
       var m = Math.floor(diff / 60), s = diff % 60;
       document.getElementById('next').textContent =
@@ -329,25 +361,6 @@ cat > "$WWW_DIR/index.html" << HTMLEOF
     }
     tick(); setInterval(tick, 1000);
   </script>
-
-  <div class="header">
-    <span>status</span>
-    <span>name</span>
-    <span>target</span>
-    <span>ping</span>
-    <span>24h</span>
-    <span>30d</span>
-    <span>down</span>
-    <span>last down</span>
-  </div>
-
-  ${ROWS}
-
-  <div class="footer">
-    <span>total: ${TOTAL}</span>
-    <span class="green">up: ${UP_COUNT}</span>
-    <span class="red">down: ${DOWN_COUNT}</span>
-  </div>
 
 </div>
 </body>
